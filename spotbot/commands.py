@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import os
 import shutil
+import signal
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -55,6 +57,8 @@ class CommandRunner:
         process = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.DEVNULL,
+            # Own process group: cancelling must also stop children (ffmpeg, yt-dlp).
+            start_new_session=True,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT if merge_stderr else asyncio.subprocess.PIPE,
         )
@@ -124,29 +128,41 @@ class CommandRunner:
                     if now - last_emit >= 0.5:
                         await on_output(line)
                         last_emit = now
+
+            if buffer and on_output is not None:
+                line = _clean_output(buffer)
+                if line:
+                    await on_output(line)
+
+            stderr_tail = (await stderr_task).strip() if stderr_task is not None else ""
+            returncode = await process.wait()
         except asyncio.CancelledError:
             if stderr_task is not None:
                 stderr_task.cancel()
-            process.terminate()
+            _signal_group(process, signal.SIGTERM)
             try:
                 await asyncio.wait_for(process.wait(), timeout=10)
             except asyncio.TimeoutError:
-                process.kill()
+                _signal_group(process, signal.SIGKILL)
                 await process.wait()
             raise
 
-        if buffer and on_output is not None:
-            line = _clean_output(buffer)
-            if line:
-                await on_output(line)
-
-        stderr_tail = (await stderr_task).strip() if stderr_task is not None else ""
-        returncode = await process.wait()
         return CommandResult(
             returncode=returncode,
             output_tail="".join(tail_parts).strip(),
             stderr_tail=stderr_tail,
         )
+
+
+def _signal_group(process: asyncio.subprocess.Process, sig: int) -> None:
+    if process.returncode is not None:
+        return
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        process.send_signal(sig)
 
 
 async def _drain_tail(stream: asyncio.StreamReader, limit: int) -> str:

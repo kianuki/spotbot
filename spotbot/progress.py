@@ -27,9 +27,17 @@ class StageState:
 
 
 class TelegramProgress:
-    def __init__(self, message: types.Message, *, interval: float) -> None:
+    def __init__(
+        self,
+        message: types.Message,
+        *,
+        interval: float,
+        reply_markup: types.InlineKeyboardMarkup | None = None,
+    ) -> None:
         self.message = message
         self.interval = interval
+        # Kept on every progress edit (e.g. the cancel button); dropped by finish().
+        self.reply_markup = reply_markup
         self._started_at = time.monotonic()
         self._last_edit_at = 0.0
         self._state = StageState(name="Подготовка")
@@ -55,7 +63,7 @@ class TelegramProgress:
 
         text = self._render()
         try:
-            await self.message.edit_text(text)
+            await self.message.edit_text(text, reply_markup=self.reply_markup)
             self._last_edit_at = now
         except Exception:
             # Telegram can reject duplicate text or very old edits; progress is helpful, not critical.

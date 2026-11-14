@@ -36,7 +36,17 @@ YouTube-ссылки тоже принимаются, но они идут че�
 /album запрос - найти альбом
 /track запрос - найти трек
 /playlist запрос - найти плейлист
+/cancel - отменить свои задачи (текущую и ожидающие в очереди)
+
+Идущую задачу можно отменить и кнопкой «Отменить» под её сообщением.
 """
+
+
+@dataclass
+class Job:
+    user_id: int
+    task: asyncio.Task[None]
+    cancel_requested: bool = False
 
 
 @dataclass
@@ -64,6 +74,7 @@ async def run_bot(settings: Settings) -> None:
     await asyncio.to_thread(pipeline.cleanup_stale_workdirs)
     semaphore = asyncio.Semaphore(settings.max_concurrent_jobs)
     pending: dict[str, PendingSelection] = {}
+    jobs: dict[str, Job] = {}
 
     def is_allowed(message: types.Message) -> bool:
         user = message.from_user
@@ -92,6 +103,43 @@ async def run_bot(settings: Settings) -> None:
     @dispatcher.message(Command("playlist"))
     async def playlist_command(message: types.Message) -> None:
         await handle_search_command(message, SearchKind.PLAYLIST)
+
+    @dispatcher.message(Command("cancel"))
+    async def cancel_command(message: types.Message) -> None:
+        if not is_allowed(message):
+            return
+        own = [job for job in jobs.values() if job.user_id == message.from_user.id and not job.cancel_requested]
+        if not own:
+            await message.answer("Нет активных задач.")
+            return
+        for job in own:
+            job.cancel_requested = True
+            job.task.cancel()
+        await message.answer(f"Отменяю задач: {len(own)}")
+
+    @dispatcher.callback_query(F.data.startswith("stop:"))
+    async def stop_job(callback: types.CallbackQuery) -> None:
+        if not callback.from_user or callback.from_user.id not in settings.allowed_user_ids:
+            await callback.answer("Доступ закрыт.", show_alert=True)
+            return
+
+        _, job_id = callback.data.split(":", 1)
+        job = jobs.get(job_id)
+        if job is None:
+            await callback.answer("Задача уже завершена.")
+            if callback.message:
+                try:
+                    await callback.message.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+            return
+        if job.user_id != callback.from_user.id:
+            await callback.answer("Это чужая задача.", show_alert=True)
+            return
+
+        job.cancel_requested = True
+        job.task.cancel()
+        await callback.answer("Отменяю")
 
     @dispatcher.message(F.text)
     async def handle_text(message: types.Message) -> None:
@@ -259,26 +307,45 @@ async def run_bot(settings: Settings) -> None:
     ) -> None:
         user_id = user_id or message.from_user.id
         selected_line = f"Выбор: {selected.title}\n" if selected else ""
+        job_id = secrets.token_urlsafe(6)
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="Отменить", callback_data=f"stop:{job_id}")]]
+        )
         status = await message.answer(
             "Задача принята.\n"
             f"Источник: {request.label}\n"
             f"{selected_line}"
-            "Если сейчас уже идет импорт, этот запрос подождет свободный слот."
+            "Если сейчас уже идет импорт, этот запрос подождет свободный слот.",
+            reply_markup=keyboard,
         )
-        progress = TelegramProgress(status, interval=settings.status_update_interval)
+        progress = TelegramProgress(status, interval=settings.status_update_interval, reply_markup=keyboard)
 
-        async with semaphore:
+        async def run_job() -> None:
             try:
-                await pipeline.run(request, user_id, progress)
-            except CommandError as exc:
+                async with semaphore:
+                    try:
+                        await pipeline.run(request, user_id, progress)
+                    except CommandError as exc:
+                        await progress.finish(
+                            "Ошибка внешней команды.\n"
+                            f"Команда: {' '.join(exc.argv[:4])}\n"
+                            f"Код выхода: {exc.result.returncode}\n\n"
+                            f"{_clip(exc.result.output_tail)}"
+                        )
+                    except Exception as exc:
+                        await progress.finish(f"Ошибка: {exc}")
+            except asyncio.CancelledError:
+                if not job.cancel_requested:
+                    raise  # bot shutdown, not a user request
                 await progress.finish(
-                    "Ошибка внешней команды.\n"
-                    f"Команда: {' '.join(exc.argv[:4])}\n"
-                    f"Код выхода: {exc.result.returncode}\n\n"
-                    f"{_clip(exc.result.output_tail)}"
+                    f"Отменено.\nИсточник: {request.label}\nВсё, что не успело загрузиться в Teldrive, удалено."
                 )
-            except Exception as exc:
-                await progress.finish(f"Ошибка: {exc}")
+            finally:
+                jobs.pop(job_id, None)
+
+        job = Job(user_id=user_id, task=asyncio.create_task(run_job()))
+        jobs[job_id] = job
+        await job.task
 
     await dispatcher.start_polling(bot)
 
