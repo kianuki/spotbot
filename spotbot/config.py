@@ -114,7 +114,7 @@ class Settings:
         return bool(self.navidrome_url and self.navidrome_user and self.navidrome_password)
 
     @property
-    def spotify_search_enabled(self) -> bool:
+    def spotify_api_enabled(self) -> bool:
         return bool(self.spotify_client_id and self.spotify_client_secret)
 
     @property

@@ -1,2 +1,5 @@
 aiogram>=3.4,<4
 aiohttp>=3.9,<4
+# Text search without a Spotify API key; spotdl uses the same package for links.
+# spotapi 1.x imports all three extras unconditionally, 2.x is a different API.
+spotapi[pymongo,redis,websocket]>=1.2.8,<2

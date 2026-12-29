@@ -1,6 +1,6 @@
 # Spotbot
 
-Spotbot позволяет автоматизировать скачивание музыки для связки `Navidrome`+`Teldrive` через `spotdl`. Прямые Spotify-ссылки работают без своего ключа; для текстового поиска нужен Spotify API ключ (пока что это узкое место: его придется выпросить у друзей).
+Spotbot позволяет автоматизировать скачивание музыки для связки `Navidrome`+`Teldrive` через `spotdl`. Spotify API ключ не обязателен: без него и прямые Spotify-ссылки, и текстовый поиск работают через анонимный доступ веб-плеера Spotify.
 
 Основной сценарий:
 
@@ -38,12 +38,10 @@ RCLONE_REMOTE=teldrive:Music
 NAVIDROME_URL=http://127.0.0.1:4533
 NAVIDROME_USER=...
 NAVIDROME_PASSWORD=...
-SPOTIFY_CLIENT_ID=...
-SPOTIFY_CLIENT_SECRET=...
 ```
 
 `ALLOWED_USER_IDS` принимает несколько Telegram ID через запятую.
-`SPOTIFY_CLIENT_ID` и `SPOTIFY_CLIENT_SECRET` нужны только для текстового поиска.
+`SPOTIFY_CLIENT_ID` и `SPOTIFY_CLIENT_SECRET` необязательны: если они заданы, текстовый поиск идет через официальный Spotify API, если нет — через `spotapi`, ту же библиотеку, которой `spotdl` открывает ссылки.
 
 ## Запуск на сервере
 
@@ -116,7 +114,16 @@ RCLONE_REFRESH_DIR=Music
 - `MAX_CONCURRENT_JOBS=1` ограничивает одновременные импорты, чтобы не забить сервер.
 - `SPOTDL_EXTRA_ARGS=--threads 1` снижает пик ОЗУ на слабых VPS (каждый поток тянет yt-dlp/ffmpeg).
 - `DEFAULT_SEARCH_KIND=album` делает обычный текст альбомным поиском. Можно поменять на `track` или `playlist`.
-- `SPOTIFY_MARKET=US` опционально ограничивает результаты Spotify Search конкретным рынком.
+- `SPOTIFY_MARKET=US` опционально ограничивает результаты Spotify Search конкретным рынком. Работает только с API ключом.
+
+## Если перестал работать поиск без ключа
+
+Анонимный доступ неофициальный, и Spotify может его изменить. Скачивание по ссылкам в `spotdl` держится на нем же, поэтому обычно ломается и то и другое. Помогает обновление `spotapi` и `spotdl`. В Docker для этого нужна сборка без кэша, обычный `--build` может оставить старые версии:
+
+```bash
+docker compose build --no-cache
+docker compose up -d
+```
 
 ## Если Navidrome не видит новые файлы
 

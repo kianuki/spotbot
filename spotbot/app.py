@@ -265,15 +265,6 @@ async def run_bot(settings: Settings) -> None:
             await _reply_or_edit(message, "Пустой запрос. Напиши название альбома, трека или плейлиста.", edit=edit)
             return
 
-        if not settings.spotify_search_enabled:
-            await _reply_or_edit(
-                message,
-                "Текстовый поиск с выбором требует Spotify Web API credentials.\n"
-                "Добавь SPOTIFY_CLIENT_ID и SPOTIFY_CLIENT_SECRET в env. Прямые Spotify-ссылки уже можно отправлять без этого.",
-                edit=edit,
-            )
-            return
-
         target_message = await _send_or_edit(message, f"Ищу {kind.value}: {query}", edit=edit)
         try:
             candidates = await spotify.search(kind, query)

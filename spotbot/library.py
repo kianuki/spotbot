@@ -139,7 +139,7 @@ class LibraryService:
         returns playlist contents to the playlist owner, so app credentials get nothing.
         """
         api_error: Exception | None = None
-        if self.settings.spotify_search_enabled:
+        if self.settings.spotify_api_enabled:
             try:
                 tracks = await self.spotify.list_tracks(url)
                 if tracks:
