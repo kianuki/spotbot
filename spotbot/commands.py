@@ -25,8 +25,11 @@ class CommandResult:
 
 class CommandError(RuntimeError):
     def __init__(self, argv: list[str], result: CommandResult) -> None:
-        command = " ".join(argv[:3])
-        super().__init__(f"{command} failed with exit code {result.returncode}")
+        message = f"{' '.join(argv[:3])} failed with exit code {result.returncode}"
+        if result.output_tail:
+            # The last line is usually the reason.
+            message += f": {result.output_tail.splitlines()[-1].strip()[:300]}"
+        super().__init__(message)
         self.argv = argv
         self.result = result
 

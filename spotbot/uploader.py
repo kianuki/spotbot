@@ -156,17 +156,19 @@ class RcloneUploader:
             raise CommandError(refresh_argv, refresh_result)
 
     def _rc_argv(self, command: str) -> list[str]:
+        # Not --rc-addr: rclone itself also reads RCLONE_RC_ADDR from the environment
+        # and joins both values into one broken address.
         argv = [
             self.settings.rclone_binary,
             "rc",
             command,
-            "--rc-addr",
+            "--url",
             self.settings.rclone_rc_addr or "",
         ]
         if self.settings.rclone_rc_user:
-            argv.extend(["--rc-user", self.settings.rclone_rc_user])
+            argv.extend(["--user", self.settings.rclone_rc_user])
         if self.settings.rclone_rc_pass:
-            argv.extend(["--rc-pass", self.settings.rclone_rc_pass])
+            argv.extend(["--pass", self.settings.rclone_rc_pass])
         return argv
 
 
