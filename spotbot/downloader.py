@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import secrets
 from pathlib import Path
 
 from .commands import CommandError, CommandRunner
 from .config import Settings
 from .detector import MusicRequest, SourceKind
-from .progress import TelegramProgress, format_file_count
+from .progress import TelegramProgress, count_media_files, format_file_count
+from .spotify import SpotifyTrackInfo
+
+
+# spotdl prints this on every Spotify request and carries on: spotapi inside it lost its
+# external list of secrets and uses a built-in one.
+SPOTDL_NOISE = "Failed to fetch secrets"
 
 
 class DownloadService:
@@ -25,17 +33,35 @@ class DownloadService:
         else:
             await self._download_with_spotdl([request.raw_text], work_dir, progress)
 
-    async def download_spotdl_urls(
+    async def download_tracks(
         self,
-        urls: list[str],
+        tracks: list[SpotifyTrackInfo],
         work_dir: Path,
         progress: TelegramProgress,
         *,
         detail: str | None = None,
     ) -> None:
-        if not urls:
-            raise RuntimeError("No Spotify URLs to download")
-        await self._download_with_spotdl(urls, work_dir, progress, detail=detail)
+        if not tracks:
+            raise RuntimeError("No Spotify tracks to download")
+        songs = [track.song for track in tracks if track.song]
+        urls = [track.url for track in tracks if not track.song]
+        if not songs:
+            await self._download_with_spotdl(urls, work_dir, progress, detail=detail)
+            return
+
+        # Outside work_dir: everything in there gets uploaded.
+        tracklist = self.settings.downloads_dir / f"tracklist-{secrets.token_hex(6)}.spotdl"
+        try:
+            tracklist.write_text(json.dumps(songs, ensure_ascii=False), encoding="utf-8")
+            await self._download_with_spotdl([str(tracklist), *urls], work_dir, progress, detail=detail)
+        except CommandError as exc:
+            # A negative code means it was killed, usually for lack of memory: links need even more.
+            if exc.result.returncode < 0 or count_media_files(work_dir):
+                raise
+            # Not a single file: this spotdl version may not accept the list. Slower, but surely supported.
+            await self._download_with_spotdl([track.url for track in tracks], work_dir, progress, detail=detail)
+        finally:
+            tracklist.unlink(missing_ok=True)
 
     async def _download_with_spotdl(
         self,
@@ -138,16 +164,13 @@ async def _run_with_heartbeat(
             await asyncio.sleep(progress.interval)
             await progress.update(stage=stage, detail=format_file_count(work_dir))
 
+    async def show(line: str) -> None:
+        if SPOTDL_NOISE not in line:
+            await progress.update(stage=stage, detail=format_file_count(work_dir), last_output=line)
+
     task = asyncio.create_task(heartbeat())
     try:
-        return await runner.run(
-            argv,
-            on_output=lambda line: progress.update(
-                stage=stage,
-                detail=format_file_count(work_dir),
-                last_output=line,
-            ),
-        )
+        return await runner.run(argv, on_output=show)
     finally:
         task.cancel()
         try:

@@ -53,9 +53,10 @@ class ImportPipeline:
 
             download_error: CommandError | None = None
             try:
-                if status and status.present and status.missing:
-                    await self.downloader.download_spotdl_urls(
-                        [item.url for item in status.missing],
+                missing = [item.track for item in status.missing] if status else []
+                if status and status.present and missing:
+                    await self.downloader.download_tracks(
+                        missing,
                         work_dir,
                         progress,
                         detail=(
@@ -64,6 +65,8 @@ class ImportPipeline:
                             f"(уже есть: {len(status.present)})"
                         ),
                     )
+                elif any(track.song for track in missing):
+                    await self.downloader.download_tracks(missing, work_dir, progress)
                 else:
                     await self.downloader.download(request, work_dir, progress)
             except CommandError as exc:

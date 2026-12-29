@@ -3,19 +3,20 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
+from typing import Awaitable, Callable
 from urllib.parse import urlparse
 
 import aiohttp
 
 from .config import Settings
+from .keyless import KeylessSpotify
 
 
-# spotapi has no overall time limit of its own: on a bad network a search could hang for minutes.
-KEYLESS_HTTP_TIMEOUT = 8
-KEYLESS_SCRIPT_TIMEOUT = 20
-KEYLESS_SEARCH_TIMEOUT = 45
+KEYLESS_TIMEOUT = 45
+# The most items spotapi asks for at once.
+KEYLESS_PAGE = 343
 
 
 class SearchKind(str, Enum):
@@ -46,6 +47,10 @@ class SpotifyTrackInfo:
     artists: tuple[str, ...]
     album: str
     track_number: int | None
+    album_id: str = ""
+    # Metadata in the format of .spotdl files. Given this, spotdl does not ask Spotify about the
+    # track, which otherwise takes it 3 slow lookups per track.
+    song: dict | None = field(default=None, compare=False, repr=False)
 
     @property
     def artist(self) -> str:
@@ -61,7 +66,7 @@ class SpotifySearchClient:
         self.settings = settings
         self._token: str | None = None
         self._token_expires_at = 0.0
-        self._keyless: _KeylessSearch | None = None
+        self._keyless: KeylessSpotify | None = None
 
     async def search(self, kind: SearchKind, query: str) -> list[SpotifyCandidate]:
         # Spotify caps search at 10 results since the February 2026 API changes.
@@ -93,34 +98,102 @@ class SpotifySearchClient:
         return _parse_candidates(kind, payload)
 
     async def _search_without_key(self, kind: SearchKind, query: str, limit: int) -> list[SpotifyCandidate]:
+        data = await self._keyless_query(
+            "searchDesktop",
+            {
+                "searchTerm": query,
+                "offset": 0,
+                # Album results lose their singles in parsing, so ask for plenty.
+                "limit": max(limit, 30) if kind == SearchKind.ALBUM else limit,
+                "numberOfTopResults": 5,
+                "includeAudiobooks": True,
+                "includeArtistHasConcertsField": False,
+                "includePreReleases": True,
+                "includeLocalConcertsField": False,
+            },
+        )
+        return _parse_keyless_candidates(kind, data)[:limit]
+
+    async def _keyless_query(self, operation: str, variables: dict) -> dict:
         # The session is taken out for the call and put back only on success: after a
-        # timeout its thread may still be running, so the next search must not share it.
-        keyless, self._keyless = self._keyless or _KeylessSearch(), None
+        # timeout its thread may still be running, so the next call must not share it.
+        keyless, self._keyless = self._keyless or KeylessSpotify(), None
         try:
-            candidates = await asyncio.wait_for(
-                asyncio.to_thread(keyless.search, kind, query, limit),
-                timeout=KEYLESS_SEARCH_TIMEOUT,
-            )
+            data = await asyncio.wait_for(asyncio.to_thread(keyless.query, operation, variables), KEYLESS_TIMEOUT)
         except asyncio.TimeoutError as exc:
-            raise SpotifySearchError(f"no answer from Spotify in {KEYLESS_SEARCH_TIMEOUT}s, try again") from exc
-        except SpotifySearchError:
-            raise
+            raise SpotifySearchError(f"no answer from Spotify in {KEYLESS_TIMEOUT}s, try again") from exc
         except Exception as exc:
             # spotapi keeps the reason (HTTP status, curl error) in .error, sometimes with a whole page.
             reason = str(getattr(exc, "error", None) or "")[:200]
             raise SpotifySearchError(
-                f"search without an API key failed: {type(exc).__name__}: {exc} {reason}".rstrip()
+                f"request without an API key failed: {type(exc).__name__}: {exc} {reason}".rstrip()
             ) from exc
         self._keyless = keyless
-        return candidates
+        return data
+
+    async def _keyless_list(self, operation: str, variables: dict, root: str, section: str) -> tuple[dict, list[dict]]:
+        """Load an album or a playlist together with all of its items."""
+        items: list[dict] = []
+        while True:
+            data = await self._keyless_query(operation, {**variables, "offset": len(items), "limit": KEYLESS_PAGE})
+            found = data.get(root) or {}
+            page = found.get(section) or {}
+            items.extend(page.get("items") or [])
+            if not page.get("items") or len(items) >= (page.get("totalCount") or 0):
+                return found, items
+
+    async def _list_tracks_without_key(self, ref: SpotifyRef) -> list[SpotifyTrackInfo]:
+        if ref.kind == SearchKind.ALBUM:
+            return await self._album_tracks_without_key(ref.spotify_id)
+        if ref.kind == SearchKind.TRACK:
+            # Only the album has everything the tags need, so take the track from there.
+            data = await self._keyless_query("getTrack", {"uri": f"spotify:track:{ref.spotify_id}"})
+            album_id = _uri_id((data.get("trackUnion") or {}).get("albumOfTrack"))
+            tracks = await self._album_tracks_without_key(album_id) if album_id else []
+            return [track for track in tracks if track.spotify_id == ref.spotify_id]
+        _, items = await self._keyless_list(
+            "fetchPlaylist",
+            {"uri": f"spotify:playlist:{ref.spotify_id}", "enableWatchFeedEntrypoint": False},
+            "playlistV2",
+            "content",
+        )
+        return _tracks_from_keyless_playlist(items)
+
+    async def _album_tracks_without_key(self, album_id: str) -> list[SpotifyTrackInfo]:
+        album, items = await self._keyless_list(
+            "getAlbum", {"locale": "", "uri": f"spotify:album:{album_id}"}, "albumUnion", "tracksV2"
+        )
+        return _tracks_from_keyless_album(album, items)
+
+    async def add_songs(
+        self,
+        tracks: list[SpotifyTrackInfo],
+        on_progress: Callable[[int, int], Awaitable[None]],
+    ) -> list[SpotifyTrackInfo]:
+        """Fill in `song` for keyless playlist tracks: a playlist says too little about their albums."""
+        album_ids = list(dict.fromkeys(track.album_id for track in tracks if track.album_id and not track.song))
+        songs: dict[str, dict | None] = {}
+        failures = 0
+        for index, album_id in enumerate(album_ids, start=1):
+            await on_progress(index, len(album_ids))
+            try:
+                album_tracks = await self._album_tracks_without_key(album_id)
+            except Exception:
+                # Not fatal: spotdl looks up tracks without a song itself, just slower.
+                failures += 1
+                if failures == 3:
+                    break
+                continue
+            failures = 0
+            songs.update((track.spotify_id, track.song) for track in album_tracks)
+        return [replace(track, song=track.song or songs.get(track.spotify_id)) for track in tracks]
 
     async def list_tracks(self, url: str) -> list[SpotifyTrackInfo]:
-        if not self.settings.spotify_api_enabled:
-            raise SpotifySearchError("SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET are required for library checks")
-
         ref = parse_spotify_url(url)
         if ref is None:
             raise SpotifySearchError(f"Not a Spotify album/track/playlist URL: {url}")
+        if not self.settings.spotify_api_enabled:
+            return await self._list_tracks_without_key(ref)
 
         if ref.kind == SearchKind.ALBUM:
             return await self._list_album_tracks(ref.spotify_id)
@@ -212,75 +285,6 @@ class SpotifySearchClient:
         return self._token
 
 
-class _KeylessSearch:
-    """Search without an API key, as an anonymous visitor of the Spotify web player.
-
-    spotdl opens links the same way and through the same library (spotapi). The access is
-    unofficial: if Spotify changes it, both break and need newer spotapi/spotdl versions.
-    Blocking and not thread-safe.
-    """
-
-    _SCRIPTS_URL = "https://open.spotifycdn.com/cdn/build/web-player/"
-    _HASH_PREFIX = '"searchDesktop","query","'
-
-    def __init__(self) -> None:
-        self._song = None  # spotapi.Song: the only spotapi class with a raw search response
-
-    def search(self, kind: SearchKind, query: str, limit: int) -> list[SpotifyCandidate]:
-        try:
-            return self._search(kind, query, limit)
-        except ImportError as exc:
-            raise SpotifySearchError(
-                f"search without an API key needs spotapi, run pip install -r requirements.txt ({exc})"
-            ) from exc
-        except Exception:
-            # Stale session, a new web player release or a network hiccup: retry once from scratch.
-            self._song = None
-            return self._search(kind, query, limit)
-
-    def _search(self, kind: SearchKind, query: str, limit: int) -> list[SpotifyCandidate]:
-        if self._song is None:
-            self._song = self._open_session()
-        payload = self._song.query_songs(query, limit=limit)
-        return _parse_keyless_candidates(kind, payload)[:limit]
-
-    def _open_session(self):
-        # Imported here because it takes ~45 MB of RAM and is not needed with an API key.
-        import spotapi
-        from spotapi.http.request import TLSClient
-
-        client = TLSClient("chrome120", "", auto_retries=1)
-        client.timeout = KEYLESS_HTTP_TIMEOUT
-        song = spotapi.Song(client=client)
-        song.base.get_session()
-        song.base.raw_hashes = f'{self._HASH_PREFIX}{self._find_query_hash(song.base)}"'
-        return song
-
-    def _find_query_hash(self, base) -> str:
-        """Find the id of the search query in the web player scripts.
-
-        Left alone, spotapi downloads all ~70 scripts for it, which takes 5 s at best.
-        The id is in the script of the search page, so that one goes first.
-        """
-        from spotapi.utils.strings import combine_chunks, extract_mappings
-
-        def load(url: str) -> str:
-            # The main script is over 1 MB, a slow link needs more than the usual timeout.
-            return str(base.client.get(url, timeout=KEYLESS_SCRIPT_TIMEOUT).response)
-
-        script = load(str(base.js_pack))
-        if self._HASH_PREFIX not in script:
-            str_mapping, hash_mapping = extract_mappings(script)
-            names = combine_chunks(hash_mapping, str_mapping)
-            for name in sorted(names, key=lambda name: "search" not in name):
-                script = load(self._SCRIPTS_URL + name)
-                if self._HASH_PREFIX in script:
-                    break
-            else:
-                raise SpotifySearchError("search query not found in the web player, spotapi may need an update")
-        return script.split(self._HASH_PREFIX, 1)[1].split('"', 1)[0]
-
-
 def search_kind_from_text(value: str, default: str = "album") -> SearchKind:
     normalized = value.lower().strip()
     aliases = {
@@ -343,8 +347,8 @@ def _parse_candidates(kind: SearchKind, payload: dict) -> list[SpotifyCandidate]
     return candidates
 
 
-def _parse_keyless_candidates(kind: SearchKind, payload: dict) -> list[SpotifyCandidate]:
-    found = (payload.get("data") or {}).get("searchV2")
+def _parse_keyless_candidates(kind: SearchKind, data: dict) -> list[SpotifyCandidate]:
+    found = data.get("searchV2")
     if not isinstance(found, dict):
         raise SpotifySearchError("Spotify returned an unexpected payload")
 
@@ -353,33 +357,126 @@ def _parse_keyless_candidates(kind: SearchKind, payload: dict) -> list[SpotifyCa
         SearchKind.TRACK: ("tracksV2", "Track"),
         SearchKind.PLAYLIST: ("playlists", "Playlist"),
     }[kind]
-    candidates: list[SpotifyCandidate] = []
-    for item in (found.get(section) or {}).get("items") or []:
-        data = (item.get("item") or item).get("data") or {}
-        if data.get("__typename") != typename or not data.get("uri"):
-            continue
+    items = [(item.get("item") or item).get("data") or {} for item in (found.get(section) or {}).get("items") or []]
+    items = [data for data in items if data.get("__typename") == typename and data.get("uri")]
+    if kind == SearchKind.ALBUM:
+        # Spotify files singles under albums, where they crowd out the real ones; songs have their
+        # own search mode. Compilations stay: soundtracks and "best of" can only be found here.
+        items = [data for data in items if data.get("type") != "SINGLE"] or items
 
-        artists = _names([artist.get("profile") or {} for artist in (data.get("artists") or {}).get("items") or []])
+    candidates: list[SpotifyCandidate] = []
+    for data in items:
+        artists = ", ".join(_keyless_artists(data))
         if kind == SearchKind.ALBUM:
             year = (data.get("date") or {}).get("year")
-            # Track counts are not in this response; the type at least tells singles from albums.
-            parts = [artists, str(year) if year else "", (data.get("type") or "").lower()]
+            label = {"SINGLE": "сингл", "EP": "EP", "COMPILATION": "сборник"}.get(data.get("type"), "")
+            parts = [artists, str(year) if year else "", label]
         elif kind == SearchKind.TRACK:
             parts = [artists, (data.get("albumOfTrack") or {}).get("name")]
         else:
             owner = ((data.get("ownerV2") or {}).get("data") or {}).get("name")
             parts = [f"by {owner}" if owner else ""]
 
-        spotify_id = data["uri"].rsplit(":", 1)[-1]
         candidates.append(
             SpotifyCandidate(
                 kind=kind,
                 title=data.get("name") or f"Untitled {kind.value}",
                 subtitle=" · ".join(part for part in parts if part),
-                url=f"https://open.spotify.com/{kind.value}/{spotify_id}",
+                url=f"https://open.spotify.com/{kind.value}/{_uri_id(data)}",
             )
         )
     return candidates
+
+
+def _tracks_from_keyless_album(album: dict, items: list[dict]) -> list[SpotifyTrackInfo]:
+    if album.get("__typename") != "Album":
+        raise SpotifySearchError("Spotify album not found")
+
+    album_id = _uri_id(album)
+    album_name = album.get("name") or "Unknown Album"
+    album_artists = _keyless_artists(album)
+    date = ((album.get("date") or {}).get("isoString") or "").split("T")[0]
+    covers = (album.get("coverArt") or {}).get("sources") or []
+    copyrights = (album.get("copyright") or {}).get("items") or []
+
+    tracks: list[SpotifyTrackInfo] = []
+    for item in items:
+        track = item.get("track") or {}
+        spotify_id, title = _uri_id(track), track.get("name")
+        if not spotify_id or not title:
+            continue
+        url = f"https://open.spotify.com/track/{spotify_id}"
+        artists = _keyless_artists(track) or album_artists or ("Unknown Artist",)
+        track_number = track.get("trackNumber")
+        tracks.append(
+            SpotifyTrackInfo(
+                spotify_id=spotify_id,
+                url=url,
+                title=title,
+                artists=artists,
+                album=album_name,
+                track_number=track_number,
+                album_id=album_id,
+                # Same values spotdl would find itself; it looks a track up again if any of
+                # genres, disc_count, tracks_count, track_number, album_id, album_artist is None.
+                song={
+                    "name": title,
+                    "artists": list(artists),
+                    "artist": artists[0],
+                    "genres": [],
+                    "disc_number": track.get("discNumber") or 1,
+                    "disc_count": (album.get("discs") or {}).get("totalCount") or 1,
+                    "album_name": album_name,
+                    "album_artist": (album_artists or artists)[0],
+                    "duration": ((track.get("duration") or {}).get("totalMilliseconds") or 0) // 1000,
+                    "year": int(date[:4] or 0),
+                    "date": date,
+                    "track_number": track_number,
+                    "tracks_count": len(items),
+                    "song_id": spotify_id,
+                    "explicit": (track.get("contentRating") or {}).get("label") == "EXPLICIT",
+                    "publisher": album.get("label") or "",
+                    "url": url,
+                    "isrc": "",
+                    "cover_url": max(covers, key=lambda cover: cover.get("width") or 0)["url"] if covers else None,
+                    "copyright_text": copyrights[0].get("text") if copyrights else None,
+                    "album_id": album_id,
+                    "album_type": (album.get("type") or "album").lower(),
+                },
+            )
+        )
+    return tracks
+
+
+def _tracks_from_keyless_playlist(items: list[dict]) -> list[SpotifyTrackInfo]:
+    tracks: list[SpotifyTrackInfo] = []
+    for item in items:
+        track = (item.get("itemV2") or {}).get("data") or {}
+        spotify_id, title = _uri_id(track), track.get("name")
+        # Playlists may also hold podcast episodes, local files and removed tracks.
+        if track.get("__typename") != "Track" or not spotify_id or not title:
+            continue
+        album = track.get("albumOfTrack") or {}
+        tracks.append(
+            SpotifyTrackInfo(
+                spotify_id=spotify_id,
+                url=f"https://open.spotify.com/track/{spotify_id}",
+                title=title,
+                artists=_keyless_artists(track) or ("Unknown Artist",),
+                album=album.get("name") or "Unknown Album",
+                track_number=track.get("trackNumber"),
+                album_id=_uri_id(album),
+            )
+        )
+    return tracks
+
+
+def _keyless_artists(entity: dict) -> tuple[str, ...]:
+    return _name_list([artist.get("profile") or {} for artist in (entity.get("artists") or {}).get("items") or []])
+
+
+def _uri_id(entity: dict | None) -> str:
+    return ((entity or {}).get("uri") or "").rsplit(":", 1)[-1]
 
 
 def parse_spotify_url(value: str) -> SpotifyRef | None:

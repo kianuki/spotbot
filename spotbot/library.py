@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 
 from .commands import CommandError, CommandRunner
@@ -93,7 +93,7 @@ class LibraryService:
             return None
         if not template_is_predictable(self.settings.spotdl_output_template):
             return None
-        if any(arg.startswith(("--output", "--restrict")) for arg in self.settings.spotdl_extra_args):
+        if any(arg.startswith(("--output", "--restrict", "--playlist-")) for arg in self.settings.spotdl_extra_args):
             return None
 
         await progress.update(
@@ -125,6 +125,7 @@ class LibraryService:
                 present.append(item)
             else:
                 missing.append(item)
+        missing = await self._add_songs(missing, progress)
 
         return LibraryStatus(
             expected=expected,
@@ -133,19 +134,18 @@ class LibraryService:
         )
 
     async def _list_tracks(self, url: str) -> list[SpotifyTrackInfo]:
-        """Spotify Web API first; spotdl's own metadata as a fallback.
+        """Spotify first, with or without an API key; spotdl's own metadata as a fallback.
 
         The fallback matters for playlists: since February 2026 the Web API only
         returns playlist contents to the playlist owner, so app credentials get nothing.
         """
         api_error: Exception | None = None
-        if self.settings.spotify_api_enabled:
-            try:
-                tracks = await self.spotify.list_tracks(url)
-                if tracks:
-                    return tracks
-            except Exception as exc:
-                api_error = exc
+        try:
+            tracks = await self.spotify.list_tracks(url)
+            if tracks:
+                return tracks
+        except Exception as exc:
+            api_error = exc
 
         try:
             return await self._list_tracks_with_spotdl(url)
@@ -199,6 +199,17 @@ class LibraryService:
                 )
             )
         return tracks
+
+    async def _add_songs(
+        self,
+        missing: list[ExpectedLibraryTrack],
+        progress: TelegramProgress,
+    ) -> list[ExpectedLibraryTrack]:
+        async def on_progress(done: int, total: int) -> None:
+            await progress.update(stage="Проверка библиотеки", detail=f"получаю данные альбомов: {done} из {total}")
+
+        tracks = await self.spotify.add_songs([item.track for item in missing], on_progress)
+        return [replace(item, track=track) for item, track in zip(missing, tracks)]
 
     def _expected_track(self, track: SpotifyTrackInfo) -> ExpectedLibraryTrack:
         relative_path = format_relative_path(
